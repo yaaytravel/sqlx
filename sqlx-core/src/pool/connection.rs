@@ -203,6 +203,12 @@ impl<DB: Database> Drop for PoolConnection<DB> {
             return;
         }
 
+        // Nothing to wait for: the next caller can have it at once, without a task.
+        if let Some(live) = self.live.take_if(|live| can_release_now(live, &self.pool)) {
+            live.float(Arc::clone(&self.pool)).release();
+            return;
+        }
+
         // We still need to spawn a task to maintain `min_connections`.
         if self.live.is_some() || self.pool.options.min_connections > 0 {
             crate::rt::spawn(self.return_to_pool());
@@ -311,7 +317,7 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         // returned to the pool; also of course, if it was dropped due to an error
         // this is simply a band-aid as SQLx-next connections should be able
         // to recover from cancellations
-        if let Err(error) = self.raw.ping().await {
+        if let Err(error) = self.raw.settle().await {
             tracing::warn!(
                 %error,
                 "error occurred while testing the connection on-release",
@@ -418,4 +424,13 @@ impl<DB: Database, C> DerefMut for Floating<DB, C> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
     }
+}
+
+/// Whether `Floating::return_to_pool()` would do nothing but wait for the server to say that an idle
+/// connection is idle.
+fn can_release_now<DB: Database>(live: &Live<DB>, pool: &PoolInner<DB>) -> bool {
+    !pool.is_closed()
+        && pool.options.after_release.is_none()
+        && !is_beyond_max_lifetime(live, &pool.options)
+        && live.raw.is_settled()
 }

@@ -45,6 +45,22 @@ pub trait Connection: Send {
     /// Checks if a connection to the database is still valid.
     fn ping(&mut self) -> impl Future<Output = Result<(), Error>> + Send + '_;
 
+    /// Whether the connection has nothing left to send or read and is in no transaction, so that a
+    /// pool can hand it to the next caller as it is.
+    ///
+    /// `false` when a driver does not keep track of that. The pool then calls [`Self::settle()`].
+    #[doc(hidden)]
+    fn is_settled(&self) -> bool {
+        false
+    }
+
+    /// Finishes what a dropped query or transaction left behind, before a pool takes the
+    /// connection back. An error means that the connection is broken.
+    #[doc(hidden)]
+    fn settle(&mut self) -> impl Future<Output = Result<(), Error>> + Send + '_ {
+        self.ping()
+    }
+
     /// Begin a new transaction or establish a savepoint within the active transaction.
     ///
     /// Returns a [`Transaction`] for controlling and tracking the new transaction.

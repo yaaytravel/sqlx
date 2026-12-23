@@ -32,10 +32,11 @@ fn options() -> anyhow::Result<PgConnectOptions> {
     Ok(dotenvy::var("DATABASE_URL")?.parse()?)
 }
 
-/// Connects through a proxy that counts how often the client speaks after the server did.
-async fn connect_counting_trips(
+/// Options for one connection through a proxy that counts how often the client speaks after the
+/// server did.
+async fn counting_trips(
     options: PgConnectOptions,
-) -> anyhow::Result<(PgConnection, Arc<AtomicUsize>)> {
+) -> anyhow::Result<(PgConnectOptions, Arc<AtomicUsize>)> {
     let server = (options.get_host().to_owned(), options.get_port());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -71,12 +72,19 @@ async fn connect_counting_trips(
         }
     });
 
-    let conn = options
+    let options = options
         .host("127.0.0.1")
         .port(port)
-        .ssl_mode(sqlx::postgres::PgSslMode::Disable)
-        .connect()
-        .await?;
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    Ok((options, trips))
+}
+
+/// Connects through a proxy that counts how often the client speaks after the server did.
+async fn connect_counting_trips(
+    options: PgConnectOptions,
+) -> anyhow::Result<(PgConnection, Arc<AtomicUsize>)> {
+    let (options, trips) = counting_trips(options).await?;
+    let conn = options.connect().await?;
     trips.store(0, Ordering::SeqCst);
     Ok((conn, trips))
 }
@@ -275,5 +283,82 @@ async fn a_pool_closes_only_the_connections_that_sat_idle() -> anyhow::Result<()
     }
 
     assert_eq!(pool.size(), 1);
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn a_pool_takes_a_connection_back_without_a_round_trip() -> anyhow::Result<()> {
+    let (options, trips) = counting_trips(options()?).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await?;
+    trips.store(0, Ordering::SeqCst);
+
+    for run in 1..=3 {
+        let one: Vec<i32> = sqlx::query_scalar("SELECT 1").fetch_all(&pool).await?;
+        assert_eq!(one, [1]);
+        // Back at once, not when a task got to it.
+        assert_eq!(pool.num_idle(), 1);
+        assert_eq!(trips.load(Ordering::SeqCst), run);
+    }
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn a_pool_finishes_what_was_dropped_before_it_lends_a_connection() -> anyhow::Result<()> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options()?)
+        .await?;
+
+    // Rows left unread.
+    {
+        let mut rows = sqlx::query("SELECT generate_series(1, 5000)").fetch(&pool);
+        let first: i32 = rows.try_next().await?.expect("5000 rows").get(0);
+        assert_eq!(first, 1);
+    }
+    let two: i32 = sqlx::query_scalar("SELECT 2").fetch_one(&pool).await?;
+    assert_eq!(two, 2);
+
+    // A query given up on before it answered.
+    let slow = sqlx::query("SELECT pg_sleep(0.3)").execute(&pool);
+    assert!(tokio::time::timeout(Duration::from_millis(50), slow)
+        .await
+        .is_err());
+    let three: i32 = sqlx::query_scalar("SELECT 3").fetch_one(&pool).await?;
+    assert_eq!(three, 3);
+
+    // A transaction dropped without a commit, and one that failed.
+    for statement in ["SELECT 1", "SELECT 1 / 0"] {
+        {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL application_name = 'dropped'")
+                .execute(&mut *tx)
+                .await?;
+            let _ = sqlx::query(statement).execute(&mut *tx).await;
+        }
+        let name: String = sqlx::query_scalar("SELECT current_setting('application_name')")
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(name, "dropped");
+    }
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn a_pool_drops_a_connection_the_server_ended() -> anyhow::Result<()> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options()?)
+        .await?;
+
+    let ended = sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())")
+        .execute(&pool)
+        .await;
+    assert!(ended.is_err());
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
+    assert_eq!(one, 1);
     Ok(())
 }

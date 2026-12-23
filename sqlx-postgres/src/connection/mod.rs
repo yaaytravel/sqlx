@@ -212,6 +212,25 @@ impl Connection for PgConnection {
         self.wait_until_ready().await
     }
 
+    fn is_settled(&self) -> bool {
+        self.inner.pending_ready_for_query_count == 0
+            && self.inner.stream.write_buffer().is_empty()
+            && matches!(self.inner.transaction_status, TransactionStatus::Idle)
+    }
+
+    async fn settle(&mut self) -> Result<(), Error> {
+        if self.is_settled() {
+            return Ok(());
+        }
+
+        // The server owes us an answer that says as much as one to a ping would.
+        if self.inner.pending_ready_for_query_count > 0 {
+            return self.wait_until_ready().await;
+        }
+
+        self.ping().await
+    }
+
     fn begin(
         &mut self,
     ) -> impl Future<Output = Result<Transaction<'_, Self::Database>, Error>> + Send + '_ {
