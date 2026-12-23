@@ -136,7 +136,7 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
         }
     };
 
-    let mut config = if tls_config.accept_invalid_certs {
+    let config = if tls_config.accept_invalid_certs {
         if let Some(user_auth) = user_auth {
             config
                 .dangerous()
@@ -201,14 +201,9 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
         }
     };
 
-    // Since the connector is now shared across attempts, session resumption can be hazardous
-    // since the server might be a proxy that fronts multiple different nodes.
-    // A TLS session ticket for one node might not be valid for the others,
-    // resulting in a connection error.
-    //
-    // Mentioned in PR https://github.com/transact-rs/sqlx/pull/4595 without a linked issue.
-    config.resumption = rustls::client::Resumption::disabled();
-
+    // Yaay: sessions are resumed, which upstream switches off here for proxies in front of several
+    // nodes. A server that does not know a ticket answers with a full handshake (RFC 8446, 4.2.11),
+    // and resuming saves most of the CPU time of every connection after the first.
     Ok(RustlsConnector {
         config: Arc::new(config),
     })

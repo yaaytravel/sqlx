@@ -11,6 +11,9 @@ Used by `yaaytravel/yaay-app`, which pins a commit.
   that a result column has such a type, its rows are read into memory before the type is asked for, once per connection and statement.
 - **A pool hands out the connection that was used last** (`sqlx-core/src/pool/inner.rs`), not the one that has waited longest. It has
   most likely prepared the statement already. Connections that are not needed stay idle, so `idle_timeout` closes them.
+- **TLS sessions are resumed** (`sqlx-core/src/net/tls/tls_rustls.rs`). Upstream switched that off with #4553. Connections made with
+  clones of the same options share their sessions, so all but the first handshake cost about a quarter of the CPU time.
+  yaay-app tests it in `lib/rs/database/tests/shared_tls.rs`.
 
 Tests: `tests/postgres/first_run.rs`. They need a database with `tests/postgres/setup.sql`:
 
