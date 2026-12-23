@@ -86,7 +86,6 @@ base64.workspace = true
 bytes = "1.2.0"
 cfg-if = { workspace = true }
 crc = { version = "3", optional = true }
-crossbeam-queue = "0.3.2"
 either = "1.6.1"
 futures-core = { version = "0.3.32", default-features = false }
 futures-io = "0.3.32"

@@ -4,15 +4,15 @@ use crate::connection::Connection;
 use crate::database::Database;
 use crate::error::Error;
 use crate::pool::{deadline_as_timeout, CloseEvent, Pool, PoolOptions};
-use crossbeam_queue::ArrayQueue;
 
 use crate::sync::{AsyncSemaphore, AsyncSemaphoreReleaser};
 
 use std::cmp;
+use std::collections::VecDeque;
 use std::future::{self, Future};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::Poll;
 
 use crate::logger::private_level_filter_to_trace_level;
@@ -24,7 +24,12 @@ use tracing::Level;
 
 pub(crate) struct PoolInner<DB: Database> {
     pub(super) connect_options: RwLock<Arc<<DB::Connection as Connection>::Options>>,
-    pub(super) idle_conns: ArrayQueue<Idle<DB>>,
+    /// The connections nobody uses, the one that was used last at the back.
+    ///
+    /// `acquire()` takes from the back: that connection has most likely prepared the statement it is
+    /// wanted for, and has been checked most recently. Taking turns instead prepares every statement
+    /// on every connection. What is left at the front is what `idle_timeout` closes.
+    idle_conns: Mutex<VecDeque<Idle<DB>>>,
     pub(super) semaphore: AsyncSemaphore,
     pub(super) size: AtomicU32,
     pub(super) num_idle: AtomicUsize,
@@ -53,7 +58,7 @@ impl<DB: Database> PoolInner<DB> {
 
         let pool = Self {
             connect_options: RwLock::new(Arc::new(connect_options)),
-            idle_conns: ArrayQueue::new(capacity),
+            idle_conns: Mutex::new(VecDeque::with_capacity(capacity)),
             semaphore: AsyncSemaphore::new(options.fair, semaphore_capacity),
             size: AtomicU32::new(0),
             num_idle: AtomicUsize::new(0),
@@ -76,16 +81,20 @@ impl<DB: Database> PoolInner<DB> {
     }
 
     pub(super) fn num_idle(&self) -> usize {
-        // We don't use `self.idle_conns.len()` as it waits for the internal
-        // head and tail pointers to stop changing for a moment before calculating the length,
-        // which may take a long time at high levels of churn.
-        //
-        // By maintaining our own atomic count, we avoid that issue entirely.
+        // Our own count, so that asking does not take the lock on `self.idle_conns`.
         self.num_idle.load(Ordering::Acquire)
     }
 
     pub(super) fn is_closed(&self) -> bool {
         self.is_closed.load(Ordering::Acquire)
+    }
+
+    /// The idle connections. Never held across an `.await`.
+    fn idle_conns(&self) -> MutexGuard<'_, VecDeque<Idle<DB>>> {
+        // Nothing that can panic runs while it is held, but a pool must survive it anyway.
+        self.idle_conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn mark_closed(&self) {
@@ -109,7 +118,9 @@ impl<DB: Database> PoolInner<DB> {
 
             let _permits = self.semaphore.acquire(permits_to_acquire).await;
 
-            while let Some(idle) = self.idle_conns.pop() {
+            // Taken out first, so that the lock is not held while they close.
+            let idle_conns = std::mem::take(&mut *self.idle_conns());
+            for idle in idle_conns {
                 let _ = idle.live.raw.close().await;
             }
 
@@ -189,11 +200,42 @@ impl<DB: Database> PoolInner<DB> {
         self.pop_idle(permit).ok()
     }
 
+    /// Take an idle connection that is past `idle_timeout` or `max_lifetime`, to close it.
+    ///
+    /// The others stay where they are, with the time they have been idle for.
+    fn try_acquire_expired(self: &Arc<Self>) -> Option<Floating<DB, Idle<DB>>> {
+        if self.is_closed() {
+            return None;
+        }
+
+        let permit = self.semaphore.try_acquire(1)?;
+
+        self.take_idle(permit, |idle_conns| {
+            let expired = idle_conns.iter().position(|idle| {
+                is_beyond_idle_timeout(idle, &self.options)
+                    || is_beyond_max_lifetime(idle, &self.options)
+            })?;
+            idle_conns.remove(expired)
+        })
+        .ok()
+    }
+
     fn pop_idle<'a>(
         self: &'a Arc<Self>,
         permit: AsyncSemaphoreReleaser<'a>,
     ) -> Result<Floating<DB, Idle<DB>>, AsyncSemaphoreReleaser<'a>> {
-        if let Some(idle) = self.idle_conns.pop() {
+        self.take_idle(permit, VecDeque::pop_back)
+    }
+
+    /// Take the idle connection that `take` removes, if any.
+    fn take_idle<'a>(
+        self: &'a Arc<Self>,
+        permit: AsyncSemaphoreReleaser<'a>,
+        take: impl FnOnce(&mut VecDeque<Idle<DB>>) -> Option<Idle<DB>>,
+    ) -> Result<Floating<DB, Idle<DB>>, AsyncSemaphoreReleaser<'a>> {
+        let idle = take(&mut self.idle_conns());
+
+        if let Some(idle) = idle {
             // Saturating: never underflow even if a concurrent `release` hasn't yet published
             // its increment. An underflow would wrap `num_idle` to `usize::MAX` and wedge the
             // maintenance task in a non-yielding spin (see `release` for the full invariant).
@@ -221,9 +263,7 @@ impl<DB: Database> PoolInner<DB> {
         // simply finds an empty queue and returns the permit without decrementing.
         self.num_idle.fetch_add(1, Ordering::AcqRel);
 
-        if self.idle_conns.push(idle).is_err() {
-            panic!("BUG: connection queue overflow in release()");
-        }
+        self.idle_conns().push_back(idle);
 
         // NOTE: we need to make sure we drop the permit *after* we push to the idle queue
         // don't decrease the size
@@ -554,26 +594,17 @@ fn spawn_maintenance_tasks<DB: Database>(pool: &Arc<PoolInner<DB>>) {
 
                     let next_run = Instant::now() + period;
 
-                    // Go over all idle connections, check for idleness and lifetime,
-                    // and if we have fewer than min_connections after reaping a connection,
-                    // open a new one immediately. Note that other connections may be popped from
-                    // the queue in the meantime - that's fine, there is no harm in checking more.
+                    // Close the idle connections that are past their time, and if we have fewer
+                    // than min_connections after reaping a connection, open a new one immediately.
                     //
-                    // Cap the iteration count at `max_connections` so that even a corrupt
-                    // `num_idle` (e.g. an underflow to `usize::MAX`) can never make this
-                    // synchronous, non-yielding loop spin unboundedly and starve the runtime.
-                    let checks = cmp::min(pool.num_idle(), pool.options.max_connections as usize);
-                    for _ in 0..checks {
-                        if let Some(conn) = pool.try_acquire() {
-                            if is_beyond_idle_timeout(&conn, &pool.options)
-                                || is_beyond_max_lifetime(&conn, &pool.options)
-                            {
-                                let _ = conn.close().await;
-                                pool.min_connections_maintenance(Some(next_run)).await;
-                            } else {
-                                pool.release(conn.into_live());
-                            }
-                        }
+                    // Cap the iteration count at `max_connections`, so that connections which
+                    // expire while this runs can never keep it going.
+                    for _ in 0..pool.options.max_connections {
+                        let Some(conn) = pool.try_acquire_expired() else {
+                            break;
+                        };
+                        let _ = conn.close().await;
+                        pool.min_connections_maintenance(Some(next_run)).await;
                     }
 
                     // Don't hold a reference to the pool while sleeping.

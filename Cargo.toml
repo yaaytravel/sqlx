@@ -476,6 +476,11 @@ path = "tests/postgres/postgres.rs"
 required-features = ["postgres"]
 
 [[test]]
+name = "postgres-first-run"
+path = "tests/postgres/first_run.rs"
+required-features = ["postgres", "derive"]
+
+[[test]]
 name = "postgres-types"
 path = "tests/postgres/types.rs"
 required-features = ["postgres"]

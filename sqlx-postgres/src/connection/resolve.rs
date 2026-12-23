@@ -218,6 +218,21 @@ impl PgConnection {
         }
     }
 
+    /// Whether every type in a statement's description is known without asking the server.
+    pub(super) fn knows_types(
+        &self,
+        parameters: &ParameterDescription,
+        rows: Option<&RowDescription>,
+    ) -> bool {
+        let columns = rows.map_or(&[][..], |rows| &rows.fields);
+
+        parameters
+            .types
+            .iter()
+            .chain(columns.iter().map(|field| &field.data_type_id))
+            .all(|oid| self.try_oid_to_type(*oid).is_some())
+    }
+
     fn try_oid_to_type(&self, oid: Oid) -> Option<PgTypeInfo> {
         PgTypeInfo::try_from_oid(oid).or_else(|| self.inner.cache_type_info.get(&oid).cloned())
     }

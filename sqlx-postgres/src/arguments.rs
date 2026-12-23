@@ -158,6 +158,12 @@ impl Arguments for PgArguments {
 }
 
 impl PgArgumentBuffer {
+    /// Whether the bytes are complete as they are, with nothing left to fill in once the server has
+    /// described the parameters.
+    pub(crate) fn is_final(&self) -> bool {
+        self.patches.is_empty() && self.hole_offsets.is_empty()
+    }
+
     pub(crate) fn encode<'q, T>(&mut self, value: T) -> Result<(), BoxDynError>
     where
         T: Encode<'q, Postgres>,

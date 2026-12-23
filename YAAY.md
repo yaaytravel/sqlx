@@ -1,0 +1,20 @@
+# Our changes to SQLx
+
+This is a fork of [transact-rs/sqlx](https://github.com/transact-rs/sqlx). `upstream` is their `main` as we last took it, and `main` is
+that plus our changes. To update: fast-forward `upstream` to theirs, then merge it into `main`.
+
+Used by `yaaytravel/yaay-app`, which pins a commit.
+
+- **The first run of a statement takes one round trip instead of two** (`sqlx-postgres/src/connection/executor.rs`). SQLx prepares a
+  statement, waits, and then runs it. Here the first run on a connection sends both together. It prepares first, as before, when
+  an argument needs something from the server (a type of its own that this connection has not seen, for example). When it turns out
+  that a result column has such a type, its rows are read into memory before the type is asked for, once per connection and statement.
+- **A pool hands out the connection that was used last** (`sqlx-core/src/pool/inner.rs`), not the one that has waited longest. It has
+  most likely prepared the statement already. Connections that are not needed stay idle, so `idle_timeout` closes them.
+
+Tests: `tests/postgres/first_run.rs`. They need a database with `tests/postgres/setup.sql`:
+
+```bash
+DATABASE_URL=postgres://... cargo test --no-default-features \
+  --features any,macros,migrate,postgres,runtime-tokio,tls-rustls-ring,derive,_unstable-all-types
+```

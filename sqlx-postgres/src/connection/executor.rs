@@ -4,12 +4,12 @@ use crate::io::{PortalId, StatementId};
 use crate::logger::{InstrumentedStream, QueryLogger};
 use crate::message::{
     self, BackendMessageFormat, Bind, Close, CommandComplete, DataRow, ParameterDescription, Parse,
-    ParseComplete, RowDescription,
+    ParseComplete, ReceivedMessage, RowDescription,
 };
 use crate::statement::PgStatementMetadata;
 use crate::{
-    statement::PgStatement, PgArguments, PgConnection, PgDatabaseError, PgQueryResult, PgRow,
-    PgTypeInfo, PgValueFormat, Postgres,
+    statement::PgStatement, types::Oid, PgArguments, PgConnection, PgDatabaseError, PgQueryResult,
+    PgRow, PgTypeInfo, PgValueFormat, Postgres,
 };
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
@@ -18,7 +18,24 @@ use futures_util::TryStreamExt;
 use sqlx_core::arguments::Arguments;
 use sqlx_core::sql_str::SqlStr;
 use sqlx_core::Either;
-use std::{pin::pin, sync::Arc};
+use std::{collections::VecDeque, pin::pin, sync::Arc};
+
+/// A statement that was sent to be parsed and executed in one go, and has types in it that this
+/// connection does not know yet.
+///
+/// Asking the server about them has to wait until the statement has finished.
+struct Undescribed {
+    id: StatementId,
+    parameters: ParameterDescription,
+    rows: Option<RowDescription>,
+}
+
+/// How a statement was started, for `PgConnection::run()` to read its results.
+struct Started {
+    format: PgValueFormat,
+    metadata: Arc<PgStatementMetadata>,
+    undescribed: Option<Undescribed>,
+}
 
 async fn prepare(
     conn: &mut PgConnection,
@@ -135,6 +152,14 @@ async fn recv_desc_rows(conn: &mut PgConnection) -> Result<Option<RowDescription
     Ok(rows)
 }
 
+async fn recv_description(
+    conn: &mut PgConnection,
+) -> Result<(ParameterDescription, Option<RowDescription>), Error> {
+    let parameters = recv_desc_params(conn).await?;
+    let rows = recv_desc_rows(conn).await?;
+    Ok((parameters, rows))
+}
+
 impl PgConnection {
     // wait for CloseComplete to indicate a statement was closed
     pub(super) async fn wait_for_close_complete(&mut self, mut count: usize) -> Result<(), Error> {
@@ -213,13 +238,229 @@ impl PgConnection {
         Ok(statement)
     }
 
+    /// Close a statement on the server, with the next messages this connection sends.
+    fn close_statement_later(&mut self, id: StatementId) -> Result<(), Error> {
+        self.inner.stream.write_msg(Close::Statement(id))?;
+        // `wait_until_ready()` reads past the answer.
+        self.write_sync();
+        Ok(())
+    }
+
+    /// Whether [`Self::prepare_and_execute`] can run a statement, and with which parameter types.
+    ///
+    /// It has to send the arguments before the server described the parameters. So it needs their
+    /// types and bytes to be complete without asking the server for anything.
+    fn param_types_for_one_trip(
+        &mut self,
+        sql: &str,
+        arguments: &PgArguments,
+        persistent: bool,
+        metadata_opt: Option<&Arc<PgStatementMetadata>>,
+    ) -> Option<Vec<Oid>> {
+        if !persistent
+            || metadata_opt.is_some()
+            || !arguments.buffer.is_final()
+            || !self.inner.cache_statement.is_enabled()
+            || self.inner.cache_statement.contains_key(sql)
+        {
+            return None;
+        }
+
+        arguments
+            .types
+            .iter()
+            .map(|ty| self.try_type_to_oid(ty))
+            .collect()
+    }
+
+    /// Prepare a statement and execute it in the same round trip, the first time this connection
+    /// runs it.
+    ///
+    /// Like `get_or_prepare()` and the messages `try_get_or_prepare()` sends after it, and leaves the
+    /// connection where they do: the next message is the answer to [`Bind`].
+    async fn prepare_and_execute(
+        &mut self,
+        sql: &str,
+        arguments: &PgArguments,
+        num_params: u16,
+        param_types: &[Oid],
+    ) -> Result<Started, Error> {
+        self.wait_until_ready().await?;
+
+        let cache = &mut self.inner.cache_statement;
+        let evicted = (cache.len() >= cache.capacity())
+            .then(|| cache.remove_lru())
+            .flatten();
+        if let Some((id, _)) = &evicted {
+            self.inner.stream.write_msg(Close::Statement(*id))?;
+        }
+
+        let id = self.inner.next_statement_id;
+        self.inner.next_statement_id = id.next();
+
+        self.inner.stream.write_msg(Parse {
+            param_types,
+            query: sql,
+            statement: id,
+        })?;
+        self.inner
+            .stream
+            .write_msg(message::Describe::Statement(id))?;
+        if let Err(error) = self.write_execute(id, arguments, num_params) {
+            // The arguments are too big to send. The messages before them are still going out.
+            self.close_statement_later(id)?;
+            return Err(error);
+        }
+        self.inner.stream.flush().await?;
+
+        if evicted.is_some() {
+            self.wait_for_close_complete(1).await?;
+        }
+
+        self.inner.stream.recv_expect::<ParseComplete>().await?;
+
+        // From here on the statement exists on the server, also when executing it fails.
+        let (parameters, rows) = match recv_description(self).await {
+            Ok(described) => described,
+            Err(error) => {
+                self.close_statement_later(id)?;
+                return Err(error);
+            }
+        };
+
+        if !self.knows_types(&parameters, rows.as_ref()) {
+            return Ok(Started {
+                format: PgValueFormat::Binary,
+                metadata: Arc::default(),
+                undescribed: Some(Undescribed {
+                    id,
+                    parameters,
+                    rows,
+                }),
+            });
+        }
+
+        let (metadata, _) = self
+            .resolve_statement_metadata::<false>(Some(parameters), rows, false)
+            .await?;
+        self.inner
+            .cache_statement
+            .insert(sql, (id, Arc::clone(&metadata)));
+
+        Ok(Started {
+            format: PgValueFormat::Binary,
+            metadata,
+            undescribed: None,
+        })
+    }
+
+    /// Finish a statement that [`Self::prepare_and_execute`] could not describe: read all its results,
+    /// ask the server about its types, and cache it.
+    ///
+    /// `first` is the first of the results. Returns them all, for `run()` to go through.
+    async fn describe_after_execute(
+        &mut self,
+        sql: &str,
+        undescribed: Undescribed,
+        first: ReceivedMessage,
+    ) -> Result<(Arc<PgStatementMetadata>, VecDeque<ReceivedMessage>), Error> {
+        let Undescribed {
+            id,
+            parameters,
+            rows,
+        } = undescribed;
+
+        let mut messages = VecDeque::from([first]);
+        // The first message answers `Bind`, so there is always a `ReadyForQuery` to come.
+        while messages
+            .back()
+            .is_some_and(|last| last.format != BackendMessageFormat::ReadyForQuery)
+        {
+            match self.inner.stream.recv().await {
+                Ok(message) => messages.push_back(message),
+                Err(error) => {
+                    self.close_statement_later(id)?;
+                    return Err(error);
+                }
+            }
+        }
+        // `run()` stops at the `ReadyForQuery`, and counts it when it gets there. But the connection is
+        // needed for other queries before that.
+        if let Some(ready) = messages.pop_back() {
+            self.handle_ready_for_query(ready)?;
+        }
+
+        let (metadata, _) = self
+            .resolve_statement_metadata::<true>(Some(parameters), rows, false)
+            .await?;
+        self.wait_until_ready().await?;
+
+        let replaced = self
+            .inner
+            .cache_statement
+            .insert(sql, (id, Arc::clone(&metadata)));
+        if let Some((id, _)) = replaced {
+            self.close_statement_later(id)?;
+        }
+
+        Ok((metadata, messages))
+    }
+
+    /// Bind the arguments to a prepared statement, execute it, and end the query.
+    fn write_execute(
+        &mut self,
+        statement: StatementId,
+        arguments: &PgArguments,
+        num_params: u16,
+    ) -> Result<(), Error> {
+        // bind to attach the arguments to the statement and create a portal
+        self.inner.stream.write_msg(Bind {
+            portal: PortalId::UNNAMED,
+            statement,
+            formats: &[PgValueFormat::Binary],
+            num_params,
+            params: &arguments.buffer,
+            result_formats: &[PgValueFormat::Binary],
+        })?;
+
+        // executes the portal up to the passed limit
+        // the protocol-level limit acts nearly identically to the `LIMIT` in SQL
+        self.inner.stream.write_msg(message::Execute {
+            portal: PortalId::UNNAMED,
+            // Non-zero limits cause query plan pessimization by disabling parallel workers:
+            // https://github.com/launchbadge/sqlx/issues/3673
+            limit: 0,
+        })?;
+        // From https://www.postgresql.org/docs/current/protocol-flow.html:
+        //
+        // "An unnamed portal is destroyed at the end of the transaction, or as
+        // soon as the next Bind statement specifying the unnamed portal as
+        // destination is issued. (Note that a simple Query message also
+        // destroys the unnamed portal."
+
+        // we ask the database server to close the unnamed portal and free the associated resources
+        // earlier - after the execution of the current query.
+        self.inner
+            .stream
+            .write_msg(Close::Portal(PortalId::UNNAMED))?;
+
+        // finally, [Sync] asks postgres to process the messages that we sent and respond with
+        // a [ReadyForQuery] message when it's completely done. Theoretically, we could send
+        // dozens of queries before a [Sync] and postgres can handle that. Execution on the server
+        // is still serial but it would reduce round-trips. Some kind of builder pattern that is
+        // termed batching might suit this.
+        self.write_sync();
+
+        Ok(())
+    }
+
     async fn try_get_or_prepare<'e, 'c: 'e, 'q: 'e>(
         &'c mut self,
         sql: &str,
         arguments: Option<&mut PgArguments>,
         persistent: bool,
         metadata_opt: Option<Arc<PgStatementMetadata>>,
-    ) -> Result<(PgValueFormat, Arc<PgStatementMetadata>), Error> {
+    ) -> Result<Started, Error> {
         let metadata: Arc<PgStatementMetadata>;
 
         let format = if let Some(arguments) = arguments {
@@ -236,6 +477,14 @@ impl PgConnection {
                 )
             })?;
 
+            if let Some(param_types) =
+                self.param_types_for_one_trip(sql, arguments, persistent, metadata_opt.as_ref())
+            {
+                return self
+                    .prepare_and_execute(sql, arguments, num_params, &param_types)
+                    .await;
+            }
+
             // prepare the statement if this our first time executing it
             // always return the statement ID here
             let (statement, metadata_) = self
@@ -250,43 +499,7 @@ impl PgConnection {
             // consume messages till `ReadyForQuery` before bind and execute
             self.wait_until_ready().await?;
 
-            // bind to attach the arguments to the statement and create a portal
-            self.inner.stream.write_msg(Bind {
-                portal: PortalId::UNNAMED,
-                statement,
-                formats: &[PgValueFormat::Binary],
-                num_params,
-                params: &arguments.buffer,
-                result_formats: &[PgValueFormat::Binary],
-            })?;
-
-            // executes the portal up to the passed limit
-            // the protocol-level limit acts nearly identically to the `LIMIT` in SQL
-            self.inner.stream.write_msg(message::Execute {
-                portal: PortalId::UNNAMED,
-                // Non-zero limits cause query plan pessimization by disabling parallel workers:
-                // https://github.com/launchbadge/sqlx/issues/3673
-                limit: 0,
-            })?;
-            // From https://www.postgresql.org/docs/current/protocol-flow.html:
-            //
-            // "An unnamed portal is destroyed at the end of the transaction, or as
-            // soon as the next Bind statement specifying the unnamed portal as
-            // destination is issued. (Note that a simple Query message also
-            // destroys the unnamed portal."
-
-            // we ask the database server to close the unnamed portal and free the associated resources
-            // earlier - after the execution of the current query.
-            self.inner
-                .stream
-                .write_msg(Close::Portal(PortalId::UNNAMED))?;
-
-            // finally, [Sync] asks postgres to process the messages that we sent and respond with
-            // a [ReadyForQuery] message when it's completely done. Theoretically, we could send
-            // dozens of queries before a [Sync] and postgres can handle that. Execution on the server
-            // is still serial but it would reduce round-trips. Some kind of builder pattern that is
-            // termed batching might suit this.
-            self.write_sync();
+            self.write_execute(statement, arguments, num_params)?;
 
             // prepared statements are binary
             PgValueFormat::Binary
@@ -303,7 +516,11 @@ impl PgConnection {
 
         self.inner.stream.flush().await?;
 
-        Ok((format, metadata))
+        Ok(Started {
+            format,
+            metadata,
+            undescribed: None,
+        })
     }
 
     pub(crate) async fn run<'e, 'c: 'e, 'q: 'e>(
@@ -321,13 +538,18 @@ impl PgConnection {
         // before we continue, wait until we are "ready" to accept more queries
         self.wait_until_ready().await?;
 
-        let (mut format, mut metadata) = self
+        let mut started = self
             .try_get_or_prepare(sql, arguments.as_mut(), persistent, metadata_opt.clone())
             .await?;
 
         let mut message = match self.inner.stream.recv().await {
             Ok(msg) => msg,
             Err(err) => {
+                // It is not cached yet, so nothing else would close it.
+                if let Some(Undescribed { id, .. }) = started.undescribed.take() {
+                    self.close_statement_later(id)?;
+                }
+
                 if let Some(clear_backend_cache) = check_stale_plan(&err) {
                     // Save transaction mode. It will be lost after invalidating
                     let is_in_tx = self.in_transaction();
@@ -342,7 +564,7 @@ impl PgConnection {
                     }
 
                     // Otherwise we can retry statement in hope everything is ok.
-                    (format, metadata) = self
+                    started = self
                         .try_get_or_prepare(
                             sql,
                             // It should be safe to retry `patch` on the same arguments
@@ -352,12 +574,41 @@ impl PgConnection {
                         )
                         .await?;
 
-                    self.inner.stream.recv().await?
+                    match self.inner.stream.recv().await {
+                        Ok(msg) => msg,
+                        Err(err) => {
+                            if let Some(Undescribed { id, .. }) = started.undescribed {
+                                self.close_statement_later(id)?;
+                            }
+                            return Err(err);
+                        }
+                    }
                 } else {
                     return Err(err);
                 }
             }
         };
+
+        let Started {
+            format,
+            mut metadata,
+            undescribed,
+        } = started;
+
+        // The results, when they had to be read before the statement could be described.
+        let mut read_ahead = None;
+        if let Some(undescribed) = undescribed {
+            let (described, messages) = self
+                .describe_after_execute(sql, undescribed, message)
+                .await?;
+            metadata = described;
+            let mut messages = messages.into_iter();
+            // Never empty, it starts with the message given above.
+            message = messages
+                .next()
+                .ok_or_else(|| err_protocol!("a statement without any result"))?;
+            read_ahead = Some(messages);
+        }
 
         let stream = try_stream! {
             loop {
@@ -435,7 +686,14 @@ impl PgConnection {
                     }
                 }
 
-                message = self.inner.stream.recv().await?;
+                message = match &mut read_ahead {
+                    None => self.inner.stream.recv().await?,
+                    Some(messages) => match messages.next() {
+                        Some(message) => message,
+                        // The `ReadyForQuery` after them has been handled.
+                        None => break,
+                    },
+                };
             }
 
             Ok(())
