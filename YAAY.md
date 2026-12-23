@@ -17,7 +17,7 @@ Used by `yaaytravel/yaay-app`, which pins a commit.
   such as a dropped transaction, the pool still waits for that. `after_release` keeps its meaning.
 - **Answers are acknowledged as they are read** (`sqlx-core/src/rt/rt_tokio/socket.rs`), not up to 40 ms later (`TCP_QUICKACK`, Linux).
   PlanetScale's PgBouncer often holds the rest of a larger answer back until then when the first half of a statement's first run
-  has been answered. Together with the two `Sync`s above it stopped in 3 of 350 runs, about as rarely as with two round trips.
+  has been answered. Together with the two `Sync`s above it stopped in 3 of 400 runs, about as rarely as with two round trips.
 - **TLS sessions are resumed** (`sqlx-core/src/net/tls/tls_rustls.rs`). Upstream switched that off with #4553. Connections made with
   clones of the same options share their sessions, so all but the first handshake cost about a quarter of the CPU time.
   yaay-app tests it in `lib/rs/database/tests/shared_tls.rs`.
