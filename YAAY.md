@@ -14,6 +14,8 @@ Used by `yaaytravel/yaay-app`, which pins a commit.
 - **TLS sessions are resumed** (`sqlx-core/src/net/tls/tls_rustls.rs`). Upstream switched that off with #4553. Connections made with
   clones of the same options share their sessions, so all but the first handshake cost about a quarter of the CPU time.
   yaay-app tests it in `lib/rs/database/tests/shared_tls.rs`.
+- **No tracing span per query**: upstream's #4270 is reverted. It copies parts of every statement, and Sentry would get a span with
+  the full SQL for each one.
 
 Tests: `tests/postgres/first_run.rs`. They need a database with `tests/postgres/setup.sql`:
 
