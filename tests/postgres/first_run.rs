@@ -192,10 +192,12 @@ async fn it_leaves_no_statement_behind_on_errors() -> anyhow::Result<()> {
     for sql in failing {
         for _ in 0..2 {
             let result = sqlx::query(sql).bind(3_i32).fetch_all(&mut conn).await;
-            assert!(
-                matches!(result, Err(sqlx::Error::Database(_))),
-                "{sql}: {result:?}"
-            );
+            let Err(sqlx::Error::Database(error)) = result else {
+                panic!("{sql}: {result:?}");
+            };
+            // The error that says what is wrong, not that the statement it was run with is missing.
+            let expected = if sql.ends_with('+') { "42601" } else { "22012" };
+            assert_eq!(error.code().as_deref(), Some(expected), "{sql}");
 
             let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut conn).await?;
             assert_eq!(one, 1, "{sql}");

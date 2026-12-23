@@ -6,7 +6,8 @@ that plus our changes. To update: fast-forward `upstream` to theirs, then merge 
 Used by `yaaytravel/yaay-app`, which pins a commit.
 
 - **The first run of a statement takes one round trip instead of two** (`sqlx-postgres/src/connection/executor.rs`). SQLx prepares a
-  statement, waits, and then runs it. Here the first run on a connection sends both together. It prepares first, as before, when
+  statement, waits, and then runs it. Here the first run on a connection sends both together, each with its own `Sync`: with one for
+  both, PlanetScale's PgBouncer often stopped for 40 ms in the middle of an answer over 12 KB. It prepares first, as before, when
   an argument needs something from the server (a type of its own that this connection has not seen, for example). When it turns out
   that a result column has such a type, its rows are read into memory before the type is asked for, once per connection and statement.
 - **A pool hands out the connection that was used last** (`sqlx-core/src/pool/inner.rs`), not the one that has waited longest. It has
@@ -14,6 +15,9 @@ Used by `yaaytravel/yaay-app`, which pins a commit.
 - **A connection goes back to its pool at once** (`sqlx-core/src/pool/connection.rs`) when it has nothing left to read or undo. SQLx
   asks the server first, after every query, and until it answers no one else can have the connection. When something is left over,
   such as a dropped transaction, the pool still waits for that. `after_release` keeps its meaning.
+- **Answers are acknowledged as they are read** (`sqlx-core/src/rt/rt_tokio/socket.rs`), not up to 40 ms later (`TCP_QUICKACK`, Linux).
+  PlanetScale's PgBouncer often holds the rest of a larger answer back until then when the first half of a statement's first run
+  has been answered. Together with the two `Sync`s above it stopped in 3 of 350 runs, about as rarely as with two round trips.
 - **TLS sessions are resumed** (`sqlx-core/src/net/tls/tls_rustls.rs`). Upstream switched that off with #4553. Connections made with
   clones of the same options share their sessions, so all but the first handshake cost about a quarter of the CPU time.
   yaay-app tests it in `lib/rs/database/tests/shared_tls.rs`.

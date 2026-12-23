@@ -246,6 +246,20 @@ impl PgConnection {
         Ok(())
     }
 
+    /// Read past the answers to everything that was sent, errors from the database included.
+    async fn skip_answers(&mut self) -> Result<(), Error> {
+        while self.inner.pending_ready_for_query_count > 0 {
+            match self.inner.stream.recv().await {
+                Ok(message) if message.format == BackendMessageFormat::ReadyForQuery => {
+                    self.handle_ready_for_query(message)?;
+                }
+                Ok(_) | Err(Error::Database(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::prepare_and_execute`] can run a statement, and with which parameter types.
     ///
     /// It has to send the arguments before the server described the parameters. So it needs their
@@ -278,6 +292,9 @@ impl PgConnection {
     ///
     /// Like `get_or_prepare()` and the messages `try_get_or_prepare()` sends after it, and leaves the
     /// connection where they do: the next message is the answer to [`Bind`].
+    ///
+    /// The two halves end in a `Sync` each, as they do in two round trips. With only the last one,
+    /// PgBouncer often stopped for 40 ms in the middle of an answer of more than 12 KB.
     async fn prepare_and_execute(
         &mut self,
         sql: &str,
@@ -306,6 +323,7 @@ impl PgConnection {
         self.inner
             .stream
             .write_msg(message::Describe::Statement(id))?;
+        self.write_sync();
         if let Err(error) = self.write_execute(id, arguments, num_params) {
             // The arguments are too big to send. The messages before them are still going out.
             self.close_statement_later(id)?;
@@ -317,16 +335,22 @@ impl PgConnection {
             self.wait_for_close_complete(1).await?;
         }
 
-        self.inner.stream.recv_expect::<ParseComplete>().await?;
+        if let Err(error) = self.inner.stream.recv_expect::<ParseComplete>().await {
+            // There is no statement, so executing it fails too. Only the first error says why.
+            self.skip_answers().await?;
+            return Err(error);
+        }
 
         // From here on the statement exists on the server, also when executing it fails.
         let (parameters, rows) = match recv_description(self).await {
             Ok(described) => described,
             Err(error) => {
+                self.skip_answers().await?;
                 self.close_statement_later(id)?;
                 return Err(error);
             }
         };
+        self.recv_ready_for_query().await?;
 
         if !self.knows_types(&parameters, rows.as_ref()) {
             return Ok(Started {
