@@ -23,6 +23,9 @@ Used by `yaaytravel/yaay-app`, which pins a commit.
   yaay-app tests it in `lib/rs/database/tests/shared_tls.rs`.
 - **No tracing span per query**: upstream's #4270 is reverted. It copies parts of every statement, and Sentry would get a span with
   the full SQL for each one.
+- **A result is read in the caller's tracing span** (`sqlx-core/src/ext/async_stream.rs`). SQLx wraps every stream in the span that was
+  current when it was made and enters it again for each row, twice per query. Every span entered costs Sentry a copy of its
+  scope. We read a result where we asked for it, so both are the same span.
 
 Tests: `tests/postgres/first_run.rs`. They need a database with `tests/postgres/setup.sql`:
 
